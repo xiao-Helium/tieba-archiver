@@ -2,7 +2,7 @@
 // @name         贴吧展开工具
 // @name:en      tieba-archiver
 // @namespace    https://gitee.com/xiao_Helium/tieba-archiver
-// @version      1.0.0
+// @version      1.0.2.2
 // @description  把百度贴吧的帖子整理成「全楼层 + 全楼中楼 + 无广告」的完整 DOM，然后用 SingleFile 一键保存成保真单文件
 // @author       xiao_He
 // @homepageURL  https://gitee.com/xiao_Helium/tieba-archiver
@@ -51,7 +51,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '1.0.0';
+  var VERSION = '1.0.2.2';
 
   // ---------------------------------------------------------------- 选择器
 
@@ -122,6 +122,8 @@
     seen: new Set(),        // 已收楼层的 data-pid
     lzlModel: new Map(),    // pid -> 该层楼中楼的最终数据（抓取阶段只写这里）
     obsSuppress: 0,         // 自己写 DOM 时临时屏蔽 observer，避免自激
+    lzlPipeline: false,     // 收尾写回/固化的整段流程：这期间 observer 不参与
+    lzlRepairLog: 0,        // 「被页面重渲染后按 model 恢复」的日志条数（防止刷屏）
     logs: [],
     stats: null
   };
@@ -295,6 +297,26 @@ function fmtSec(ms) { return (Math.max(0, ms) / 1000).toFixed(1) + 's'; }
     if (n) log('清理：标题栏已恢复为普通文档流');
   }
 
+  /**
+   * 把标题栏钉死回文档流。
+   * 贴吧的吸顶是 scroll 监听「加类 + 写内联 top」：收尾清一次没用——用户整理完滚着看帖、
+   * 或保存工具自己滚动，都会把 tbui_follow_fixed / top:0px 再加回来，然后一起存进存档。
+   * 这里注一条 id 优先级的 CSS（压得过 `.tbui_follow_fixed{position:fixed!important}`），
+   * 类加不加回来都不影响渲染，SingleFile 也会把这条规则存进单文件。
+   * 不在滚动时反复摘类：摘类会让标题栏在 fixed/static 之间来回跳，可能和贴吧的滚动监听打起来。
+   */
+  function guardTitleBar() {
+    if (document.getElementById('ta-titlebar-guard')) return;
+    var st = document.createElement('style');
+    st.id = 'ta-titlebar-guard';
+    st.textContent =
+      '#j_core_title_wrap.tbui_follow_fixed,#j_core_title_wrap.core_title_absolute_bright,' +
+      '#j_core_title_wrap.core_title_fixed,#j_core_title_wrap.core_title_absolute{' +
+      'position:static!important;top:auto!important;left:auto!important;right:auto!important;' +
+      'z-index:auto!important}';
+    (document.head || document.documentElement).appendChild(st);
+  }
+
   function normalizeThreadTitle(root) {
     $$('.core_title_txt', root || document).forEach(function (el) {
       var t = cleanTitleText(el.textContent);
@@ -466,6 +488,7 @@ function fmtSec(ms) { return (Math.max(0, ms) / 1000).toFixed(1) + 's'; }
     var host = document.createElement('div');
     host.id = HOST_ID;
     host.setAttribute('data-ta-ui', '1');
+    host.setAttribute('data-ta-version', VERSION);
     host.style.cssText = 'all:initial;position:fixed;z-index:2147483000;right:16px;top:96px;font-family:system-ui,-apple-system,"Microsoft YaHei",sans-serif;';
     var shadow = host.attachShadow({ mode: 'open' });
     shadow.innerHTML = [
@@ -903,6 +926,7 @@ function fmtSec(ms) { return (Math.max(0, ms) / 1000).toFixed(1) + 's'; }
   var lzlApiCache = new Map();           // pid -> 只缓存「确认完整」的结果
   var lzlApiTotal = new Map();           // pid -> 服务器明确给出的条数（翻到空页/短页才算）
   var lzlApiTrace = [];                  // 诊断用：每层一行
+  var lzlApiCounted = new Set();         // 已经算进 floors 的 pid（同一层可能请求多次）
   var lzlApiSkip = 0;                    // 接口连续硬失败后，先跳过这么多层再试
   var lzlApiLast = 0;                    // 上次请求时间，用来给请求之间留间隔
 
@@ -912,6 +936,7 @@ function fmtSec(ms) { return (Math.max(0, ms) / 1000).toFixed(1) + 's'; }
     lzlApiCache = new Map();
     lzlApiTotal = new Map();
     lzlApiTrace = [];
+    lzlApiCounted = new Set();
     lzlApiSkip = 0;
     lzlApiLast = 0;
   }
@@ -1077,7 +1102,10 @@ function fmtSec(ms) { return (Math.max(0, ms) / 1000).toFixed(1) + 's'; }
       lzlApiDead = 0;
     }
 
-    if (nodes.length || exhausted) lzlApiStats.floors++;
+    if ((nodes.length || exhausted) && !lzlApiCounted.has(ids.pid)) {
+      lzlApiCounted.add(ids.pid);
+      lzlApiStats.floors++;
+    }
     if (exhausted && status === 'ok') {
       lzlApiTotal.set(ids.pid, nodes.length);
       lzlApiCache.set(ids.pid, res);
@@ -1315,7 +1343,6 @@ function fmtSec(ms) { return (Math.max(0, ms) / 1000).toFixed(1) + 's'; }
     var pending = 0;
     var pendingFloors = new Set();
     var CONTROL_SEL = '.lzl_more, .j_lzl_more, .lzl_link_unfold, .lzl_link_fold, .lzl_li_pager';
-    var CHANGE_SEL = S.lzlItem + ', .j_lzl_container, .core_reply_wrapper, ' + CONTROL_SEL;
 
     var scheduleClean = function () {
       if (pending) return;
@@ -1329,6 +1356,9 @@ function fmtSec(ms) { return (Math.max(0, ms) / 1000).toFixed(1) + 's'; }
     };
 
     var obs = new MutationObserver(function (muts) {
+      // 收尾写回/固化那一段是我们自己在重写整块 DOM，observer 不参与；
+      // 那之后贴吧如果还动这块，下面的逻辑会按 model 补回来。
+      if (state.lzlPipeline) return;
       if (state.obsSuppress) return;
       var hitControl = false;
       for (var i = 0; i < muts.length; i++) {
@@ -1338,11 +1368,12 @@ function fmtSec(ms) { return (Math.max(0, ms) / 1000).toFixed(1) + 's'; }
           if (n.nodeType !== 1) continue;
           if (n.matches && n.matches(CONTROL_SEL)) hitControl = true;
           if (!hitControl && n.querySelector && n.querySelector(CONTROL_SEL)) hitControl = true;
-          // 贴吧晚到的 ajax 可能整个换掉容器，也可能只塞回 5 条首屏；
-          // 只要新增节点落在有 model 的楼层里，就让这一层按 model 恢复。
-          if (n.closest && n.closest(S.floor) &&
-              (n.matches(CHANGE_SEL) || (n.querySelector && n.querySelector(CHANGE_SEL)))) {
-            var pid = floorIds(n.closest(S.floor)).pid;
+          // 贴吧晚到的 ajax 可能整个换掉容器，也可能只塞回 5 条首屏（05:01 那次就是后者）。
+          // 只要有 model 的楼层里出现任何新增元素，就让这一层按 model 复核一遍——
+          // 不再只认 li/容器选择器，否则它换个包装结构我们就看不见了。
+          var host = n.closest ? n.closest(S.floor) : null;
+          if (host) {
+            var pid = floorIds(host).pid;
             if (pid && state.lzlModel.has(pid)) pendingFloors.add(pid);
           }
         }
@@ -1491,14 +1522,19 @@ function fmtSec(ms) { return (Math.max(0, ms) / 1000).toFixed(1) + 's'; }
     var claim = pageClaim;
     var serverTotal = null;
     var apiStatus = '';
+    var apiSuspect = false;
 
     // 0) 接口不再依赖 interactive：fetch 回来的页面没有脚本，但 data-field 里的
     //    tid/pid 仍然够用。旧代码在这里把整页 fetch 页的楼中楼全降级成第一屏，是长贴缺口的主因之一。
     var apiWanted = claim > 0 || bag.size > 0;
     if (lzlApiSkip > 0 && apiWanted) lzlApiSkip--;
     var wantApi = settings.lzlApi !== false && !lzlApiSkip && apiWanted;
+    // 接口翻到短页/空页才算拿到定论；没定论时页面自称的条数不能当完整依据。
+    var apiAuthoritative = false;
     if (wantApi) {
-      var api = await fetchLzlApi(floorEl, claim);
+      // 首轮也带 _= 破缓存：撞上 CDN 的陈旧副本时接口会安静地少给几条，
+      // 而那几行还会被当成「服务器就这么多」，整层就这么静默截断了。
+      var api = await fetchLzlApi(floorEl, claim, true);
       if (api) {
         apiStatus = api.status;
         res.source = 'api';
@@ -1514,9 +1550,33 @@ function fmtSec(ms) { return (Math.max(0, ms) / 1000).toFixed(1) + 's'; }
           // 服务器翻到空页/短页：这才是权威总数，页面文案偏大时以它为准。
           serverTotal = bag.size;
           claim = bag.size;
+          apiAuthoritative = true;
+          // 接口给的比页面声称的少：可能真是删了/隐藏了，也可能只是这份响应旧了。
+          // 冲突时才多要一次（带 _=），两次取大；两次都少就认，不再反复点展开。
+          if (pageClaim > bag.size) {
+            var again = await fetchLzlApi(floorEl, Math.max(pageClaim, bag.size), true);
+            if (again && again.nodes.length) {
+              again.nodes.forEach(function (node) {
+                var key = lzlKey(node);
+                if (!bag.has(key)) bag.set(key, node);
+              });
+              if (again.exhausted) {
+                serverTotal = bag.size;
+                claim = bag.size;
+              } else if (again.total != null) {
+                serverTotal = again.total;
+                claim = again.total;
+              }
+            } else if (!again || again.status === 'blocked' || again.status === 'error') {
+              // 页面说 7、接口给 5，复核又被挡：多半是接口那边旧了，不能当定论。
+              // 标成「没走通」，交给收尾重试，别静默按 5 条收尾。
+              apiSuspect = true;
+            }
+          }
         }
       }
     }
+    if (settings.lzlApi !== false && pageClaim > 0 && !apiAuthoritative) apiSuspect = true;
 
     // 一条都没有、容器里还在转圈：先滚到可见处等它自己请求第一屏。
     // fetch 页没有脚本，滚了也没用，只在 interactive 时做。
@@ -1549,9 +1609,12 @@ function fmtSec(ms) { return (Math.max(0, ms) / 1000).toFixed(1) + 's'; }
     var status;
     if (serverTotal != null) {
       claim = serverTotal;
-      status = got >= serverTotal ? 'complete' : 'partial';
+      // 条数够、但接口没拿到定论（首轮短页 + 复核被挡）：不判 complete，留给收尾重试。
+      status = got >= serverTotal ? (apiSuspect ? 'unknown' : 'complete') : 'partial';
     } else if (got >= claim) {
-      status = 'complete';
+      // 条数够、但接口没拿到定论：页面首屏可能本来就短（页面自己也只认这几条），
+      // 这时不能判 complete，留给收尾重试；也不加「只抓到」提示，避免误报。
+      status = apiSuspect ? 'unknown' : 'complete';
     } else if (got > 0) {
       status = 'partial';
     } else {
@@ -1566,6 +1629,7 @@ function fmtSec(ms) { return (Math.max(0, ms) / 1000).toFixed(1) + 's'; }
     res.source = res.source === 'none' && got ? 'click' : res.source;
     res.items = Array.from(bag.values());
     res.apiStatus = apiStatus;
+    res.apiSuspect = apiSuspect;
     return res;
   }
 
@@ -1631,6 +1695,101 @@ function fmtSec(ms) { return (Math.max(0, ms) / 1000).toFixed(1) + 's'; }
       cont = null;                       // 没写进去（容器又被换了）→ 再来一次
     }
     return false;
+  }
+
+  // ---------------------------------------------------------------- 楼中楼固化（v1.0.2.1）
+
+  /**
+   * 写回完成后，把这块楼中楼从贴吧手里摘出来。
+   *
+   * 贴吧的楼中楼 ajax 是按 `j_lzl_*` 钩子类和容器 `data-field` 里的 pid 找目标的：
+   * 钩子还在，它随时能把我们写好的 7 条重刷回它自己首屏的 5 条
+   * （2026-12-4 05:01 那份存档就是这么丢的：接口拿到 7 条、DOM 也写进 7 条，
+   *  几十毫秒后贴吧又渲了一次，只剩首屏 5 条，还塞了个空的 lzl_post_hidden）。
+   *
+   * 这里把钩子类换成无前缀的同名类（j_lzl_m_w → lzl_m_w），删掉 lzl_hidden_* 这类 id
+   * 和容器上的 data-field，再用副本替换原节点：它按类名查不到，拿着旧引用也只能
+   * 往已经卸载的节点里写。样式类（core_reply_content / lzl_single_post / lzl_cnt）原样保留。
+   */
+  function stripLzlHooks(root) {
+    var all = [root].concat(Array.prototype.slice.call(root.querySelectorAll('*')));
+    all.forEach(function (el) {
+      var cls = el.getAttribute && el.getAttribute('class');
+      if (cls && /(^|\s)j_lzl/.test(cls)) {
+        el.setAttribute('class', cls.split(/\s+/).filter(Boolean).map(function (c) {
+          return /^j_lzl/.test(c) ? c.replace(/^j_/, '') : c;
+        }).join(' '));
+      }
+      var id = el.getAttribute && el.getAttribute('id');
+      if (id && /^lzl_(hidden|container)/.test(id)) el.removeAttribute('id');
+      if (el.tagName === 'UL' && !el.children.length &&
+          /(^|\s)(lzl_post_hidden|sf-hidden)(\s|$)/.test(el.getAttribute('class') || '')) {
+        el.remove();                      // 贴吧自己塞的空「隐藏回复」容器
+      }
+    });
+    var df = root.getAttribute && root.getAttribute('data-field');
+    if (df && /["']pid["']\s*:/.test(df)) root.removeAttribute('data-field');
+  }
+
+  /**
+   * 冻结一层：钩子摘掉 + 换节点。重复调用安全。
+   * 已经换过节点的（data-ta-frozen）直接就地摘钩子——修复写回时新塞进去的条目
+   * 是从接口 HTML 克隆来的，自带 j_lzl_s_p 之类的钩子，得再摘一遍。
+   */
+  function freezeLzlBlock(floorEl) {
+    var cont = lzlContainer(floorEl);
+    if (!cont || !cont.parentNode) return false;
+    var wrap = lzlWrap(floorEl);
+    if (cont.getAttribute('data-ta-frozen')) {
+      try { if (wrap) stripLzlHooks(wrap); else stripLzlHooks(cont); } catch (e) { /* 忽略 */ }
+      return false;
+    }
+    var clone;
+    try { clone = cont.cloneNode(true); } catch (e) { return false; }
+    clone.setAttribute('data-ta-frozen', '1');
+    try { stripLzlHooks(clone); } catch (e) { /* 保底：钩子没摘干净也要把内容换上 */ }
+    try { cont.parentNode.replaceChild(clone, cont); } catch (e) { return false; }
+    // 容器外的兄弟节点也带钩子（j_lzl_editor_container / j_lzl_r），一并摘掉
+    try { if (wrap) stripLzlHooks(wrap); } catch (e) { /* 忽略 */ }
+    return true;
+  }
+
+  /** 冻结所有有 model 的楼层 */
+  function freezeAllLzl() {
+    var n = 0;
+    allFloors(document).forEach(function (f) {
+      var pid = floorIds(f).pid;
+      if (!pid || !state.lzlModel.has(pid)) return;
+      if (freezeLzlBlock(f)) n++;
+    });
+    return n;
+  }
+
+  /**
+   * 按 model 复核每层实际写进 DOM 的条数，少了就按 model 补回。
+   * 事件驱动：只在收尾复核和 observer 命中时调用，不定时轮询、不 sleep。
+   */
+  function verifyLzlDom(reason) {
+    var fixed = [];
+    allFloors(document).forEach(function (f) {
+      var pid = floorIds(f).pid;
+      var m = pid ? state.lzlModel.get(pid) : null;
+      if (!m || !m.items.length) return;
+      var ul = lzlUl(lzlContainer(f));
+      var cur = ul ? ul.querySelectorAll(S.lzlItem).length : 0;
+      if (cur >= m.items.length) { m.wrote = cur; return; }
+      renderFloorModel(pid, true);
+      var ul2 = lzlUl(lzlContainer(f));
+      var now = ul2 ? ul2.querySelectorAll(S.lzlItem).length : 0;
+      m.wrote = now;
+      if (now > cur) fixed.push(m.no + '：' + cur + '→' + now);
+    });
+    if (fixed.length) {
+      recomputeLzlStats();
+      log((reason || '复核') + '：' + fixed.length + ' 层楼中楼被页面重渲染，已按 model 恢复（' +
+        fixed.join('，') + '）', 'warn');
+    }
+    return fixed.length;
   }
 
   // ---------------------------------------------------------------- 楼中楼模型 / 最终渲染
@@ -1701,6 +1860,7 @@ function fmtSec(ms) { return (Math.max(0, ms) / 1000).toFixed(1) + 's'; }
       total: res.total,
       status: status,
       apiStatus: res.apiStatus || '',
+      apiSuspect: !!res.apiSuspect,
       source: res.source || 'none',
       items: items,
       keys: keys
@@ -1779,9 +1939,13 @@ function fmtSec(ms) { return (Math.max(0, ms) / 1000).toFixed(1) + 's'; }
     log('楼中楼：写回 ' + rendered + ' 层' + (notes ? '，' + notes + ' 层有缺口' : ''));
   }
 
-  /** observer 兜底：贴吧晚到 ajax 把容器换掉后，按 model 恢复这一层 */
-  function renderFloorModel(pid) {
-    if (state.obsSuppress) return;
+  /**
+   * observer / 复核兜底：贴吧晚到 ajax 把容器换掉或重刷掉条目后，按 model 恢复这一层。
+   * force=true 时跳过 obsSuppress（收尾复核用：那时候的抑制计数是清理定时器留下的，
+   * 不能因为它就不修）。
+   */
+  function renderFloorModel(pid, force) {
+    if (state.obsSuppress && !force) return;
     var m = state.lzlModel.get(pid);
     if (!m || !m.floorEl || !m.floorEl.isConnected || !m.items.length) return;
     var cont = lzlContainer(m.floorEl);
@@ -1802,6 +1966,12 @@ function fmtSec(ms) { return (Math.max(0, ms) / 1000).toFixed(1) + 's'; }
       revealLzl(m.floorEl);
       cleanLzlControls(m.floorEl);
       stripLzlLoading(cont);
+      freezeLzlBlock(m.floorEl);        // 修完立刻重新固化，别给贴吧再刷一次的机会
+      if (m.wrote > cur && (state.lzlRepairLog || 0) < 6) {
+        state.lzlRepairLog = (state.lzlRepairLog || 0) + 1;
+        log('复核：第 ' + m.no + ' 楼楼中楼被页面重渲染（' + cur + '→' + m.wrote +
+          '），已按 model 恢复', 'warn');
+      }
     } finally {
       setTimeout(function () { state.obsSuppress = Math.max(0, state.obsSuppress - 1); }, 0);
     }
@@ -1815,9 +1985,12 @@ function fmtSec(ms) { return (Math.max(0, ms) / 1000).toFixed(1) + 's'; }
     if (!settings.expandLzl || settings.lzlApi === false || state.stop) return;
     var pending = [];
     state.lzlModel.forEach(function (m) {
-      if (m.status !== 'complete' && m.claim > m.items.length) pending.push(m);
+      // 老情况：条数就不够；新情况：条数看着够，但接口没拿到定论，可能被页面首屏骗了。
+      if (m.status === 'unknown' || (m.status !== 'complete' && m.claim > m.items.length)) pending.push(m);
     });
-    pending = pending.slice(0, 10);
+    // 接口没走通的层排前面：它们看着完整，其实最可能藏着缺口。
+    pending.sort(function (a, b) { return (b.apiSuspect ? 1 : 0) - (a.apiSuspect ? 1 : 0); });
+    pending = pending.slice(0, 12);
     if (!pending.length) return;
     await sleep(800);
     var fixed = 0;
@@ -1843,9 +2016,11 @@ function fmtSec(ms) { return (Math.max(0, ms) / 1000).toFixed(1) + 's'; }
         m.claim = Math.max(m.items.length, api.total);
       }
       if (api.exhausted) {
+        m.apiSuspect = false;
         m.status = m.items.length >= m.claim ? 'complete' : 'partial';
       } else if (api.status === 'blocked' || api.status === 'error') {
         m.status = 'partial';
+        m.apiSuspect = true;
         break;
       } else {
         m.status = m.items.length >= m.claim ? 'complete' : 'partial';
@@ -2311,6 +2486,7 @@ function fmtSec(ms) { return (Math.max(0, ms) / 1000).toFixed(1) + 's'; }
     avatarStopLogged = false;
     state.lzlModel = new Map();
     state.obsSuppress = 0;
+    state.lzlRepairLog = 0;
     state.seen = new Set();
     state.stats = newStats();
     state.curPn = getCurPn();
@@ -2401,29 +2577,41 @@ function fmtSec(ms) { return (Math.max(0, ms) / 1000).toFixed(1) + 's'; }
         await retryIncompleteLzl();
       }
       setStatus('正在写回楼中楼…');
-      renderLzlModel();
+      // 这一段是我们自己在重写整块 DOM（写回 → 排序 → 补头像 → 收尾），observer 全程不参与；
+      // 结束后统一冻结 + 按 model 复核一次，把这段窗口里贴吧可能做的重渲染一并抹平。
+      state.lzlPipeline = true;
+      try {
+        renderLzlModel();
 
-      sortFloors();
-      applyRange(spec);
-      state.stats.floors = allFloors().length;
-      scrubLoginInfo(document);
-      scrubHotTopic(document);
-      normalizeThreadTitle(document);
-      unfixTitleBar(document);
-      fixLazyImages(document);
+        sortFloors();
+        applyRange(spec);
+        state.stats.floors = allFloors().length;
+        scrubLoginInfo(document);
+        scrubHotTopic(document);
+        normalizeThreadTitle(document);
+        unfixTitleBar(document);
+        fixLazyImages(document);
 
-      // 头像只补一遍：先裁掉不要的楼层，别为马上要删的 183 层白探一遍。
-      var tAv = Date.now();
-      var avFixed = await restoreAvatars(document);
-      state.stats.msAvatar += Date.now() - tAv;
-      if (avFixed) log('头像：补回 ' + avFixed + ' 个');
+        // 头像只补一遍：先裁掉不要的楼层，别为马上要删的 183 层白探一遍。
+        var tAv = Date.now();
+        var avFixed = await restoreAvatars(document);
+        state.stats.msAvatar += Date.now() - tAv;
+        if (avFixed) log('头像：补回 ' + avFixed + ' 个');
 
-      unlockCollapsedImages(document);
-      if (settings.cleanNoise) cleanupNoise();
-      cleanPager();
-      stripLzlLoading(document);
-      finalizeLzl(document);
-      watchLzlControls();
+        unlockCollapsedImages(document);
+        if (settings.cleanNoise) cleanupNoise();
+        cleanPager();
+        stripLzlLoading(document);
+        finalizeLzl(document);
+        watchLzlControls();
+        // 固化：摘掉贴吧的 j_lzl_* 钩子、lzl_hidden_* id 和容器 data-field，再换节点，
+        // 让它晚到的 ajax 既找不到目标、也写不进我们这块（v1.0.2.1）。
+        var frozen = freezeAllLzl();
+        if (frozen) log('楼中楼：' + frozen + ' 层已固化（摘掉贴吧的渲染钩子）');
+      } finally {
+        state.lzlPipeline = false;
+      }
+      verifyLzlDom('写回后复核');
 
       var fp = getFloorParent();
       if (fp && fp.style) fp.style.paddingBottom = '0';
@@ -2442,9 +2630,18 @@ function fmtSec(ms) { return (Math.max(0, ms) / 1000).toFixed(1) + 's'; }
       var missNote = state.stats.lzlMissing.length
         ? '，有 ' + state.stats.lzlMissing.length + ' 层楼中楼没补齐（见诊断）'
         : '';
-      var bad = stopped || state.stats.lzlMissing.length > 0 || state.stats.pagesFailed.length > 0;
+      // 接口没走到定论的层：条数看着够，但页面首屏可能本来就短，不能当没事。
+      var suspectFloors = [];
+      state.lzlModel.forEach(function (m) {
+        if (m.apiSuspect && m.status !== 'complete') suspectFloors.push(m.no);
+      });
+      var suspectNote = suspectFloors.length
+        ? '，有 ' + suspectFloors.length + ' 层楼中楼接口没走通（条数可能不全，见诊断）'
+        : '';
+      var bad = stopped || state.stats.lzlMissing.length > 0 ||
+        state.stats.pagesFailed.length > 0 || suspectFloors.length > 0;
       setStatus('完成：' + summary);
-      log('完成：' + summary + missNote, bad ? 'warn' : 'ok');
+      log('完成：' + summary + missNote + suspectNote, bad ? 'warn' : 'ok');
       if (lzlApiTrace.length) {
         var trace = lzlApiTrace.slice(0, 40).join('，');
         if (lzlApiTrace.length > 40) trace += '…等 ' + lzlApiTrace.length + ' 层';
@@ -2454,6 +2651,11 @@ function fmtSec(ms) { return (Math.max(0, ms) / 1000).toFixed(1) + 's'; }
         log('楼中楼走接口：' + lzlApiStats.floors + ' 层' +
           (lzlApiStats.fail ? '，接口失败 ' + lzlApiStats.fail + ' 次' : '') +
           '；其余楼层走页面首屏/点击兜底', lzlApiStats.fail ? 'warn' : 'ok');
+      }
+      if (suspectFloors.length) {
+        log('接口未走通：' + suspectFloors.length + ' 层（第 ' +
+          suspectFloors.slice(0, 10).join('、') + (suspectFloors.length > 10 ? ' …' : '') +
+          ' 楼）——这几层按页面当时给的条数收的，可能偏少；重跑一次通常能补上', 'warn');
       }
       log('总耗时 ' + fmtSec(Date.now() - tAll) + '（楼中楼 ' + fmtSec(state.stats.msLzl) +
         ' · 头像 ' + fmtSec(state.stats.msAvatar) + '）', 'ok');
@@ -2826,7 +3028,7 @@ function fmtSec(ms) { return (Math.max(0, ms) / 1000).toFixed(1) + 's'; }
 
   function showDiag() {
     var floors = allFloors();
-    var claims = 0, got = 0, pending = [], apiBad = [];
+    var claims = 0, got = 0, pending = [], apiBad = [], suspect = [];
     if (state.lzlModel.size) {
       // 有 model 时以 model 为准：DOM 里可能还躺着旧的首屏条目或贴吧刚插回来的控件。
       state.lzlModel.forEach(function (m) {
@@ -2836,6 +3038,10 @@ function fmtSec(ms) { return (Math.max(0, ms) / 1000).toFixed(1) + 's'; }
         got += g;
         if (m.apiStatus === 'blocked' || m.apiStatus === 'error') {
           apiBad.push('第 ' + m.no + ' 楼[' + m.apiStatus + ']');
+        }
+        if (m.apiSuspect && m.status !== 'complete') {
+          suspect.push('第 ' + m.no + ' 楼 ' + g + '/' + c +
+            (m.apiStatus ? ' [' + m.apiStatus + ']' : ' [未请求]'));
         }
         if (g < c) {
           pending.push('第 ' + m.no + ' 楼 ' + g + '/' + c +
@@ -2873,6 +3079,8 @@ function fmtSec(ms) { return (Math.max(0, ms) / 1000).toFixed(1) + 's'; }
       apiLine,
       apiBad.length ? '接口失败层：' + apiBad.slice(0, 20).join('，') +
         (apiBad.length > 20 ? ' …共 ' + apiBad.length + ' 层' : '') : '',
+      suspect.length ? '接口未走通层（条数可能不全）：' + suspect.slice(0, 20).join('，') +
+        (suspect.length > 20 ? ' …共 ' + suspect.length + ' 层' : '') : '',
       lzlApiTrace.length ? '接口明细：' + lzlApiTrace.slice(0, 12).join('，') +
         (lzlApiTrace.length > 12 ? ' …共 ' + lzlApiTrace.length + ' 层' : '') : '',
       '楼中楼输入框残留：' + $$('.lzl_editor_container,.j_lzl_editor_container').length +
@@ -2895,8 +3103,42 @@ function fmtSec(ms) { return (Math.max(0, ms) / 1000).toFixed(1) + 's'; }
 
   // ---------------------------------------------------------------- 启动
 
+  /**
+   * 另一个贴吧脚本已经挂了自己的面板（最常见是旧版「贴吧整帖助手」）：
+   * 两边都用 #tieba-archive-host 当锚点，谁先注入谁建 UI，后注入的那个
+   * 会在 mountUI 里静默 return——表现就是「明明装了新版，面板还是旧版本号」。
+   * 我们自己的 host 带 data-ta-ui，没有这个标记就是别人建的。
+   */
+  function detectForeignHost() {
+    var host = document.getElementById(HOST_ID);
+    if (!host || host.getAttribute('data-ta-ui')) return false;
+    try {
+      console.warn('[贴吧归档] 检测到另一个贴吧脚本已挂载面板（可能是旧版「贴吧整帖助手」），' +
+        '本脚本 v' + VERSION + ' 不接管 UI。到篡改猴里停用旧脚本后刷新即可。');
+    } catch (e) { /* 控制台不可用也不影响 */ }
+    showDuplicateHint();
+    return true;
+  }
+
+  function showDuplicateHint() {
+    if (document.getElementById('ta-dup-hint')) return;
+    var box = document.createElement('div');
+    box.id = 'ta-dup-hint';
+    box.style.cssText = 'position:fixed;z-index:2147483647;left:16px;top:96px;max-width:360px;' +
+      'background:#fff8e6;color:#664d03;border:1px solid #ffe08a;border-radius:10px;' +
+      'padding:10px 12px;font:12.5px/1.6 system-ui,-apple-system,"Microsoft YaHei",sans-serif;' +
+      'box-shadow:0 8px 24px rgba(0,0,0,.14);';
+    box.innerHTML = '<b>贴吧归档 v' + esc(VERSION) + ' 没有接管面板</b><br>' +
+      '页面上已经有另一个贴吧脚本（多半是旧版「贴吧整帖助手」）挂了面板。' +
+      '到篡改猴里停用那个旧脚本，再刷新本页。' +
+      '<div><button style="margin-top:6px;cursor:pointer">知道了</button></div>';
+    box.querySelector('button').addEventListener('click', function () { box.remove(); });
+    (document.body || document.documentElement).appendChild(box);
+  }
+
   function init(tries) {
     tries = tries || 0;
+    if (detectForeignHost()) return;   // 面板被别的脚本占了，别再抢
     var floors = allFloors();
     // 页面偶尔会比 document-idle 更晚一点才渲染出楼层，给几次机会再放弃
     if (!floors.length && tries < 12) {
@@ -2904,6 +3146,7 @@ function fmtSec(ms) { return (Math.max(0, ms) / 1000).toFixed(1) + 's'; }
       return;
     }
     if (!$('#j_p_postlist') && !floors.length) return; // 不是帖子主体页（比如列表页），不注入
+    guardTitleBar();
     mountUI();
     log('已加载 v' + VERSION + '（面板自动隐藏：' + (settings.hideUiOnSave ? '开' : '关') + '）：' + getThreadTitle());
     var totalPages = getTotalPages();

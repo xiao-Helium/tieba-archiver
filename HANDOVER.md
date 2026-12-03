@@ -2,7 +2,7 @@
 
 面向**要改这个脚本的人**（包括未来的我）。用户怎么装、怎么用，看 [README.md](README.md)；每一版改了什么，看本机的 `CHANGELOG.md`（不公开）。
 
-当前版本 **1.0.0**。内部一路迭代到 4.0.10，首次公开分享重新编号。公开仓只放分发用的文件；`legacy/`、`CHANGELOG.md`、`TODO.md` 留在本地开发环境，不公开。
+当前版本 **1.0.2.2**。内部一路迭代到 4.0.10，首次公开分享重新编号。公开仓只放分发用的文件；`legacy/`、`CHANGELOG.md`、`TODO.md` 留在本地开发环境，不公开。
 
 ---
 
@@ -141,8 +141,13 @@
 
   `.core_reply_content` 不能省：贴吧的 `.core_reply_content li{padding-top:10px}` 和 `padding:4px 15px 14px` 都挂在这层；少了它，条目会挤在一起，容器 `min-height:290px` 还会撑出空白。`finishLzl` 会补这层，并把 `min-height` 压回 0。
 
-- 徽章：接口只在 `.lzl_cnt` 的 `data-field.iconArr.level.pic_url` 给图，没有徽章 DOM。用官方结构补：
+- 写回之后要「固化」，不能只写一次就算完（v1.0.2.1）：
+  - `stripLzlHooks(root)`：`j_lzl*` 类去掉 `j_` 前缀（`j_lzl_m_w` → `lzl_m_w`），删掉 `lzl_hidden_*` / `lzl_container*` 这类 id、删空的 `ul.lzl_post_hidden`，容器 `data-field` 里有 pid 也删掉。样式类（`core_reply_content` / `lzl_single_post` / `lzl_cnt`）一个都不能动——贴吧的排版 CSS 全挂在上面。
+  - `freezeLzlBlock(floorEl)`：`cloneNode(true)` 摘净钩子后 `replaceChild` 换上去，并给新节点打 `data-ta-frozen="1"`；已经换过的层调用时只就地再摘一遍（修复写回会新塞进带钩子的条目）。容器外的兄弟节点（`j_lzl_editor_container`、`j_lzl_r`）也在 `lzlWrap` 子树里，一起摘。
+  - 为什么换节点而不是只摘类：贴吧的评论 ajax 是拿着 `j_lzl_m_w` / `lzl_hidden_*` 这些锚点去 query 的，摘类它就找不到；就算它缓存了旧引用，写进的也是已经 `replaceChild` 卸载掉的节点，不会出现在存档里。
+  - `state.lzlPipeline` 包住整段写回→固化，observer 在这期间不参与；结束后 `watchLzlControls()` 只看「有 model 的楼层里出现任何新增元素」，命中就 `renderFloorModel(pid, true)` 重渲染 + 重新固化。
 
+- 徽章：接口只在 `.lzl_cnt` 的 `data-field.iconArr.level.pic_url` 给图，没有徽章 DOM。用官方结构补：
   ```html
   <div class="pre_icon_wrap pre_icon_wrap_theme1">
     <a class="icon_tbworld" ...></a>
@@ -161,15 +166,17 @@
 
 ## 5. 收尾清理
 
-顺序：`retryIncompleteLzl → renderLzlModel → sortFloors → applyRange → scrubLoginInfo → scrubHotTopic → normalizeThreadTitle → unfixTitleBar → fixLazyImages → restoreAvatars → unlockCollapsedImages → cleanupNoise → cleanPager → stripLzlLoading → finalizeLzl → watchLzlControls`。
+顺序：`retryIncompleteLzl → renderLzlModel → sortFloors → applyRange → scrubLoginInfo → scrubHotTopic → normalizeThreadTitle → unfixTitleBar → fixLazyImages → restoreAvatars → unlockCollapsedImages → cleanupNoise → cleanPager → stripLzlLoading → finalizeLzl → watchLzlControls → freezeAllLzl → verifyLzlDom`。
+
+`state.lzlPipeline` 从 `renderLzlModel` 一直盖到 `freezeAllLzl`，这期间 observer 直接 return——写回和固化不能被自己触发的回调打断。`verifyLzlDom` 在管线结束后按 model 逐层比对，少了就重渲染，并打一条「被页面重渲染（a→b）」的 warn。
 
 | 步骤 | 干什么 | 为什么 |
 |---|---|---|
-| 接口重试 | 只挑 model 里有缺口的前 10 层，等 800ms 再串行请求一次 | 比 3.9 对 188 层每层补扫便宜得多；blocked/error 立即 break |
+| 接口重试 | 只挑「条数不够」或「接口没拿到定论（unknown）」的层，最多 12 层，接口没走通的排前面，等 800ms 再串行请求一次 | 比 3.9 对 188 层每层补扫便宜得多；blocked/error 立即 break |
 | 楼中楼写回 | 按 model 一次性重建容器内容，partial 加灰字，空层收起 | 抓取阶段容器可能已被贴吧换掉；最后写一次，晚到 ajax 写不进新节点 |
 | 裁楼层 | 按 `floorRange` 删除不要的楼层；`keepFirst` 保留 1 楼 | 存档只留用户要的部分 |
 | 隐私清理 | 删 `#com_userbar`、`#my_tieba_mod`、`.topic_list_box` | 前两块含当前账号名/头像/个人主页；热议榜是推荐内容；楼层作者不动 |
-| 标题归位 | 去掉“回复：”前缀；移除 `tbui_follow_fixed` / `core_title_absolute_bright` / `thread_theme_bright_absolute`，清标题栏 `position/top` | 滚动后贴吧加的吸顶类会被 SingleFile 一起存下，标题跑到页面最上面 |
+| 标题归位 | 去掉“回复：”前缀；`guardTitleBar()` 注 id 优先级的守门 CSS（类加回来也不生效），`unfixTitleBar()` 收尾移除 `tbui_follow_fixed` / `core_title_absolute_bright` / `thread_theme_bright_absolute` 并清 `position/top` | 滚动后贴吧加的吸顶类会被 SingleFile 一起存下，标题跑到页面最上面；只收尾清一次挡不住之后再滚 |
 | 懒加载图片归位 | `data-original` / `data-src` / `data-lazy-src` 搬回 `src`，去掉 `loading="lazy"` | 否则存下来是灰图 |
 | 头像还原 | 透明 svg / 1px / `head_80.jpg` 占位 → 按 `portrait` 拼 `himg.bdimg.com`，先用 `new Image()` 探；收尾只补一遍，不再只修前 60 个 | 离线存档里宁缺勿破图；失败只冷却 60 秒，不永久拉黑 |
 | 去广告 | ①噪音白名单 ②`#j_p_postlist` 下没有 `data-pid` 的节点 ③楼层外 class/id 带整词 `ad` 的容器 | 三层都可整体关掉 |
@@ -178,6 +185,7 @@
 | 底部收尾 | 保留 `.pb_footer > .p_thread`（「N 回复贴，共1页 · 返回××吧」），删编辑器/协议/页脚版权 | 3.1 曾整块删 `.pb_footer`，把这条也删了 |
 | 空白带清理 | 从后往前扫「子树无字无图」的容器；只在 `cleanPager` 里跑一次 | 只对框类标签生效，且认 CSS 背景图/伪元素；要跳过脚本自己的 shadow host |
 | 死链清理 | 删「回复(28)」「收起回复」「还有N条回复，点击查看」「页码」 | 贴吧懒加载会**重新插回来** → 挂 `MutationObserver` |
+| 楼中楼固化 | `freezeAllLzl()` 把每层容器替换成摘净 `j_lzl_*` 钩子的副本；`state.lzlPipeline` 结束后 observer 只看「有 model 的楼层里有没有新增元素」，命中就按 model 重渲染 + 固化 | 写回后 DOM 一直开着给贴吧：晚到的评论 ajax 拿 `j_lzl_m_w` / `lzl_hidden_*` 当锚点，能把我们刚补的条目整片重刷掉（只留首屏 5 条） |
 | 大图展开 | 删 `.replace_tip`，放开 `.replace_div` 高度 | 「点击展开，查看完整图片」的图其实已在 DOM 里 |
 
 ---
@@ -199,8 +207,11 @@
 | 面板跑完自己消失 | `collapseBlankShells` 把 shadow host 当空壳删了 | `isOwnUI()` 跳过 host 及包含 host 的祖先 |
 | 楼中楼白底、缺灰底 | 容器带 `hideLzl` | `finishLzl` / `revealLzl` 移除 `hideLzl` |
 | 楼中楼行挤、下面空一块 | 少了 `.core_reply_content` 包装层 + `min-height` | 补包装层，`min-height:0` |
-| 标题跑到页面最上面 | 滚动后的吸顶类被保存 | `unfixTitleBar()` 移除类/内联定位 |
+| 标题跑到页面最上面 | 滚动后的吸顶类被保存（收尾清完，保存前滚动又加回来） | `guardTitleBar()` 注一条 id 优先级的守门 CSS 常驻兜底 + `unfixTitleBar()` 收尾清一次；不在滚动时反复摘类，免得和贴吧的监听打架 |
+| 5 楼明明 7 条楼中楼，存档里只有 5 条、页面还什么都没提示 | 接口这一趟回的是旧副本：短页只给 5 条，被当成「服务器就这么多」的权威总数，`claim` 从 7 掉到 5，`got >= claim` 判 complete；两个最新回复（17:04、17:08 那两条）就这么无声丢了 | 冲突时带 `_=` 再要一次、两次取大；接口没拿到定论时状态记 `unknown`、不判 complete，交收尾重试，并在「完成」日志与诊断里报「接口未走通」 |
+| 接口 7/7、写回也是 7 条，浏览器里却只剩 5 条（还没保存） | 写回后 DOM 一直开着给贴吧：晚到的评论 ajax 拿 `j_lzl_m_w` / `lzl_hidden_*` 当锚点，往同一个 ul 里重刷首屏 5 条，我们补的条目被冲掉；坏档里那个空的 `<ul class="lzl_post_hidden" id="lzl_hidden_4">` 就是它留下的 | 写回完立刻 `freezeAllLzl()` 换节点 + 摘钩子；管线期间 observer 不参与，之后只看「有没有新增元素」→ 按 model 重渲染 + 再固化，并打一条「被页面重渲染」的 warn |
 | 保存版出现登录信息/热议榜 | 页面自带 | `scrubLoginInfo()` / `scrubHotTopic()` |
+| 装了新版却没效果，面板和日志还是 v1.0.0 | 篡改猴里同时开着旧版「贴吧整帖助手 1.0.0」：两套脚本都用 `#tieba-archive-host` 当锚点，旧的先注入，新脚本 `mountUI()` 看到 host 已存在就静默 return。前四轮修复（1.0.1/1.0.2/1.0.2.1）测的一直是旧代码 | 新版启动时 `detectForeignHost()` 认 `data-ta-ui` 标记，发现 host 不是自己建的就**不接管 UI**，改在左上角弹黄色提示让人去停用旧脚本；`README` 安装一节写了这条，`mountUI` 的 host 上带 `data-ta-version` 方便对版本 |
 
 ---
 
@@ -224,6 +235,20 @@
 7. 短贴（不是只有 1 页）不慢于 3.6 基线。
 8. 手动构造/遇到百度安全验证：应快速停止并提示，不白等 iframe。
 
+### 7.3 坏样本留档
+
+- 出 bug 时保存下来的存档统一放 `bug-samples/`，**不修补**，留作对照；`.git/info/exclude` 里有 `/bug-samples/`，打包发版不会带出去。
+- 命名 `YYYY-MM-DD-症状.html`，并在 `bug-samples/INDEX.md` 登记：症状 / 存档里的证据 / 根因 / 对应 CHANGELOG 条目。单个约 5 MB，攒多了要清。
+
+### 7.4 本地回归夹具（改楼中楼相关代码必跑）
+
+贴吧线上复现不了「接口回旧副本」这种时序，所以用一份假页面 + 假接口跑：
+
+1. `_fixture.html`（仓库根目录，被 `.gitignore` 的 `/_*` 排除）：一个 2 楼的小帖子，5 楼 `data-field` 里 `total_num=7`、`j_lzl_m_w` 里只有 5 条，6 楼没有楼中楼。
+2. 脚本只在 `/p/<数字>` 这种 pathname 下挂载（`getTid()`），所以 fixture 的 URL 必须带 `/p/8640139954`：把 fixture 复制成临时目录里的 `p/8640139954.html`，脚本副本放同目录根，`python -m http.server 8781` 起在那个目录，打开 `http://127.0.0.1:8781/p/8640139954.html`。
+3. 用 Playwright 在页面里 stub `window.fetch`（只截 `/p/comment`，按第几次调用返回不同内容）→ 动态插 `<script src="/tieba-archiver.user.js">` → 点 shadow DOM 里的 `button.act.run` → 等 `.status` 以「完成」开头。
+4. 四个必测场景：①第一次回 5 条短页、第二次（复核）回 7 条 → 期望 `楼中楼 7/7`、无灰字、`接口明细` 两行；②第一次 403、重试时回 7 条 → 期望 `接口重试：补回 1 层` + `7/7`；③两次都少/都被挡 → 期望 5 条 + `接口未走通：N 层` 的 warn，绝不出现「静默 complete」；④正常 7/7 之后再模拟贴吧重刷（把 ul 里 7 条换成前 5 条）→ 期望 1.5 秒内恢复 7 条、`[class*="j_lzl"]` 计数为 0、日志出现「复核：第 5 楼楼中楼被页面重渲染（5→7）」。
+
 ---
 
 ## 8. 已知短板
@@ -239,7 +264,7 @@
 
 ## 9. 版本、提交与发布
 
-- 当前 `@version` / `VERSION` 是 **1.0.0**；这是内部 4.0.10 之后首次公开编号。不要为了“看起来连续”改回 4.x。
+- 当前 `@version` / `VERSION` 是 **1.0.2.2**；1.0.0 是内部 4.0.10 之后首次公开编号，不要为了“看起来连续”改回 4.x。楼中楼没修完之前按 1.0.2.x 递增，下一个 1.0.2.3。
 - 发布前跑 `node --check tieba-archiver.user.js` 和 `git diff --check`。
 - 主仓 <https://gitee.com/xiao_Helium/tieba-archiver> ，GitHub 镜像 <https://github.com/xiao-Helium/tieba-archiver> 由 Gitee 自动推送、只读；不要在 GitHub 网页上直接改文件，下次镜像会把改动覆盖掉。
 - 打包只带 `tieba-archiver.user.js`、`README.md`、`HANDOVER.md`。
