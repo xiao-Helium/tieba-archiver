@@ -2,7 +2,7 @@
 // @name         贴吧展开工具
 // @name:en      tieba-archiver
 // @namespace    https://gitee.com/xiao_Helium/tieba-archiver
-// @version      1.0.2.2
+// @version      1.0.2.3
 // @description  把百度贴吧的帖子整理成「全楼层 + 全楼中楼 + 无广告」的完整 DOM，然后用 SingleFile 一键保存成保真单文件
 // @author       xiao_He
 // @homepageURL  https://gitee.com/xiao_Helium/tieba-archiver
@@ -51,7 +51,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '1.0.2.2';
+  var VERSION = '1.0.2.3';
 
   // ---------------------------------------------------------------- 选择器
 
@@ -484,7 +484,12 @@ function fmtSec(ms) { return (Math.max(0, ms) / 1000).toFixed(1) + 's'; }
   var ui = {};
 
   function mountUI() {
-    if (document.getElementById(HOST_ID)) return;
+    var existing = document.getElementById(HOST_ID);
+    if (existing) {
+      // 不是我们这版建的（旧脚本抢在前面挂了 UI），给个提示别让人以为「新版没生效」
+      if (!isOwnHost(existing) && typeof showDuplicateHint === 'function') showDuplicateHint();
+      return;
+    }
     var host = document.createElement('div');
     host.id = HOST_ID;
     host.setAttribute('data-ta-ui', '1');
@@ -567,6 +572,7 @@ function fmtSec(ms) { return (Math.max(0, ms) / 1000).toFixed(1) + 's'; }
     ].join('');
 
     document.body.appendChild(host);
+    watchDuplicateHost(host);
 
     ui.host = host;
     ui.shadow = shadow;
@@ -3107,11 +3113,21 @@ function fmtSec(ms) { return (Math.max(0, ms) / 1000).toFixed(1) + 's'; }
    * 另一个贴吧脚本已经挂了自己的面板（最常见是旧版「贴吧整帖助手」）：
    * 两边都用 #tieba-archive-host 当锚点，谁先注入谁建 UI，后注入的那个
    * 会在 mountUI 里静默 return——表现就是「明明装了新版，面板还是旧版本号」。
-   * 我们自己的 host 带 data-ta-ui，没有这个标记就是别人建的。
+   *
+   * 判断不能只看 data-ta-ui：旧版是同一份代码改出来的，也带这个属性，
+   * 所以还得对版本号——面板右上角那串就是它自己写的。
    */
+  function isOwnHost(host) {
+    if (!host) return false;
+    if (host.getAttribute('data-ta-version') === VERSION) return true;
+    var sr = host.shadowRoot;
+    var ver = sr && sr.querySelector ? sr.querySelector('.hd .ver') : null;
+    return !!(ver && String(ver.textContent || '').trim() === 'v' + VERSION);
+  }
+
   function detectForeignHost() {
     var host = document.getElementById(HOST_ID);
-    if (!host || host.getAttribute('data-ta-ui')) return false;
+    if (!host || isOwnHost(host)) return false;
     try {
       console.warn('[贴吧归档] 检测到另一个贴吧脚本已挂载面板（可能是旧版「贴吧整帖助手」），' +
         '本脚本 v' + VERSION + ' 不接管 UI。到篡改猴里停用旧脚本后刷新即可。');
@@ -3120,7 +3136,35 @@ function fmtSec(ms) { return (Math.max(0, ms) / 1000).toFixed(1) + 's'; }
     return true;
   }
 
-  function showDuplicateHint() {
+  /**
+   * 反过来的时序：我们先挂好了面板，旧脚本随后才注入。
+   * 事件驱动，盯 body 新增节点，出现第二个同 id 的 host 就提示一次。
+   */
+  function watchDuplicateHost(ownHost) {
+    if (!window.MutationObserver) return;
+    var mo = new MutationObserver(function (records) {
+      for (var i = 0; i < records.length; i++) {
+        var added = records[i].addedNodes;
+        for (var j = 0; j < added.length; j++) {
+          var n = added[j];
+          if (n.nodeType === 1 && n.id === HOST_ID && n !== ownHost) {
+            mo.disconnect();
+            try {
+              console.warn('[贴吧归档] 又有一个贴吧脚本挂了同 id 的面板，可能装了旧版，建议到篡改猴里停用它。');
+            } catch (e) { /* 忽略 */ }
+            showDuplicateHint('late');
+            return;
+          }
+        }
+      }
+    });
+    mo.observe(document.body, { childList: true, subtree: false });
+  }
+
+  /**
+   * @param {string} [mode] 'skipped'（面板被别人占了，我们没接管）/ 'late'（我们挂了，旧脚本随后又挂了一个）
+   */
+  function showDuplicateHint(mode) {
     if (document.getElementById('ta-dup-hint')) return;
     var box = document.createElement('div');
     box.id = 'ta-dup-hint';
@@ -3128,9 +3172,11 @@ function fmtSec(ms) { return (Math.max(0, ms) / 1000).toFixed(1) + 's'; }
       'background:#fff8e6;color:#664d03;border:1px solid #ffe08a;border-radius:10px;' +
       'padding:10px 12px;font:12.5px/1.6 system-ui,-apple-system,"Microsoft YaHei",sans-serif;' +
       'box-shadow:0 8px 24px rgba(0,0,0,.14);';
-    box.innerHTML = '<b>贴吧归档 v' + esc(VERSION) + ' 没有接管面板</b><br>' +
-      '页面上已经有另一个贴吧脚本（多半是旧版「贴吧整帖助手」）挂了面板。' +
-      '到篡改猴里停用那个旧脚本，再刷新本页。' +
+    box.innerHTML = '<b>检测到另一个贴吧脚本（v' + esc(VERSION) + '）</b><br>' +
+      (mode === 'late'
+        ? '本脚本已经挂了面板，但页面上又冒出一个同名的旧脚本面板。两套同时跑容易互相覆盖，'
+        : '本脚本没有接管面板：页面上已经有一个别的贴吧脚本（多半是旧版「贴吧整帖助手」）先挂了。') +
+      '请到篡改猴里停用旧脚本，再刷新本页。' +
       '<div><button style="margin-top:6px;cursor:pointer">知道了</button></div>';
     box.querySelector('button').addEventListener('click', function () { box.remove(); });
     (document.body || document.documentElement).appendChild(box);
