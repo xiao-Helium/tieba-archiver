@@ -2,7 +2,7 @@
 // @name         贴吧展开工具
 // @name:en      tieba-archiver
 // @namespace    https://gitee.com/xiao_Helium/tieba-archiver
-// @version      1.0.2.4
+// @version      1.0.2.5
 // @description  把百度贴吧的帖子整理成「全楼层 + 全楼中楼 + 无广告」的完整 DOM，然后用 SingleFile 一键保存成保真单文件
 // @author       xiao_He
 // @homepageURL  https://gitee.com/xiao_Helium/tieba-archiver
@@ -51,7 +51,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '1.0.2.4';
+  var VERSION = '1.0.2.5';
 
   // ---------------------------------------------------------------- 选择器
 
@@ -3176,7 +3176,7 @@ function fmtSec(ms) { return (Math.max(0, ms) / 1000).toFixed(1) + 's'; }
       (mode === 'late'
         ? '本脚本已经挂了面板，但页面上又冒出一个同名的脚本面板。两套同时跑容易互相覆盖，'
         : '本脚本没有接管面板：页面上已经有一个别的贴吧脚本先挂了。') +
-      '请到脚本管理器里只保留这一份，再刷新本页。' +
+      '请到脚本管理器里只保留一份，再刷新本页。' +
       '<div><button style="margin-top:6px;cursor:pointer">知道了</button></div>';
     box.querySelector('button').addEventListener('click', function () { box.remove(); });
     (document.body || document.documentElement).appendChild(box);
