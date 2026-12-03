@@ -2,7 +2,7 @@
 
 面向**要改这个脚本的人**（包括未来的我）。用户怎么装、怎么用，看 [README.md](README.md)；每一版改了什么，看本机的 `CHANGELOG.md`（不公开）。
 
-当前版本 **1.0.2.3**。内部一路迭代到 4.0.10，首次公开分享重新编号。公开仓只放分发用的文件；`legacy/`、`CHANGELOG.md`、`TODO.md` 留在本地开发环境，不公开。
+当前版本 **1.0.2.4**。内部一路迭代到 4.0.10，首次公开分享重新编号。公开仓只放分发用的文件；`legacy/`、`CHANGELOG.md`、`TODO.md` 留在本地开发环境，不公开。
 
 ---
 
@@ -264,7 +264,7 @@
 
 ## 9. 版本、提交与发布
 
-- 当前 `@version` / `VERSION` 是 **1.0.2.3**；1.0.0 是内部 4.0.10 之后首次公开编号，不要为了“看起来连续”改回 4.x。楼中楼没修完之前按 1.0.2.x 递增，下一个 1.0.2.4。
+- 当前 `@version` / `VERSION` 是 **1.0.2.4**；1.0.0 是内部 4.0.10 之后首次公开编号，不要为了“看起来连续”改回 4.x。楼中楼没修完之前按 1.0.2.x 递增，下一个 1.0.2.5。
 - 发布前跑 `node --check tieba-archiver.user.js` 和 `git diff --check`。
 - 主仓 <https://gitee.com/xiao_Helium/tieba-archiver> ，GitHub 镜像 <https://github.com/xiao-Helium/tieba-archiver> 由 Gitee 自动推送、只读；不要在 GitHub 网页上直接改文件，下次镜像会把改动覆盖掉。
 - 打包只带 `tieba-archiver.user.js`、`README.md`、`HANDOVER.md`。
